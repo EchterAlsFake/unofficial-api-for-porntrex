@@ -1,3 +1,10 @@
+# 2.1.0
+
+- Connect a signed-in account with a browser cookie jar or a cookie mapping.
+- Browse playlists, favorite videos, favorite albums and subscribed members.
+- Read separate subscription feeds for videos and albums, or list a member’s uploads.
+- Resolve album photos by stable links and download the original JPEGs.
+
 # 2.0.0
 
 Release 2.0.0

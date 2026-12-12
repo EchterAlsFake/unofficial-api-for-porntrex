@@ -10,7 +10,10 @@ import asyncio
 import logging
 
 from typing import AsyncGenerator, ClassVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import partial
+from http.cookiejar import CookieJar
+from pathlib import Path
 from selectolax.lexbor import LexborHTMLParser
 from base_api.modules.config import IteratorConfig, RuntimeConfig
 from base_api import (
@@ -25,6 +28,7 @@ from base_api import (
     RetryPolicy,
     ScrapeErrorContext,
     ScrapeResult,
+    ScrapeStream,
     media_field,
     make_iterator_config,
     is_resource_gone,
@@ -33,7 +37,7 @@ from base_api import (
 )
 import argparse
 
-from porntrex_api.modules import errors as provider_errors
+from porntrex_api.modules import account as library, errors as provider_errors
 from base_api import update_url_query
 from urllib.parse import urlsplit, quote
 from base_api import profile_base_url
@@ -192,6 +196,13 @@ class Video(BaseMedia):
             thumbnail = None
             logger.warning("Thumbnail not found for %s", self.url)
 
+        # Single-stream players sometimes omit the quality in flashvars.
+        # Use the page's sole download label for the public player file.
+        if not json_data.get("video_url_text") and not any(key.startswith("video_alt_url") for key in json_data):
+            labels = {match[1] for node in parser.css(".video-info .download li a")
+                      if (match := PATTERN_RESOLUTION_TEXT.search(node.text(strip=True)))}
+            if len(labels) == 1:
+                json_data["video_url_text"] = f"{labels.pop()}p"
         pairs = self._collect_height_url_pairs(json_data)
         video_qualities = [str(h) for h, _ in pairs]
         direct_download_urls = [url for _, url in pairs]
@@ -409,12 +420,211 @@ class Channel(ChannelModelHelper):
     pass
 
 
+def _video(*, core, **fields):
+    return Video(core=library.media_core(core), **fields)
+
+
+@dataclass(kw_only=True, slots=True)
+class User(BaseMedia):
+    """A PornTrex member. Only their uploaded videos belong in this feed."""
+
+    name: str | None = media_field("html")
+    loader_methods: ClassVar[dict[str, str]] = {"html": "_load_html"}
+
+    async def _load_html(self):
+        content = await self.core.fetch_text(self.url + "videos/")
+        node = LexborHTMLParser(content).css_first(".user-name .value, .user-name")
+        if not node:
+            raise NotFound("PornTrex member profile missing.")
+        return {"name": node.text(strip=True)}
+
+    def videos(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Video]:
+        return library.stream(self.core, self.url + "videos/", library.UPLOADS, _video, library.video_rows,
+                              pages, iterator_config, start_page)
+
+
+@dataclass(kw_only=True, slots=True)
+class Playlist(BaseMedia):
+    name: str | None = media_field("html")
+    video_count: int | None = media_field("html")
+    thumbnail: str | None = media_field("html")
+    loader_methods: ClassVar[dict[str, str]] = {"html": "_load_html"}
+
+    async def _load_html(self):
+        content = await self.core.fetch_text(self.url)
+        root = library.listing(content, library.PLAYLIST_ITEMS)
+        title = LexborHTMLParser(content).css_first("h1, p.title-video")
+        rows = list(library.video_rows(root))
+        return {"name": title.text(strip=True) if title else None,
+                "video_count": len(rows) if not root.css_first(".pagination") else None,
+                "thumbnail": rows[0].get("thumbnail") if rows else None}
+
+    def videos(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Video]:
+        return library.stream(self.core, self.url, library.PLAYLIST_ITEMS, _video, library.video_rows,
+                              pages, iterator_config, start_page)
+
+
+@dataclass(kw_only=True, slots=True, repr=False)
+class Image(BaseMedia):
+    """A JPEG with a persistent album link and a temporary original-file URL."""
+
+    image_id: str
+    title: str
+    thumbnail: str | None
+    author: str | None
+    download_url: str = field(repr=False)
+    width: int = media_field("dimensions")
+    height: int = media_field("dimensions")
+    loader_methods: ClassVar[dict[str, str]] = {"dimensions": "_load_dimensions"}
+
+    async def _load_dimensions(self):
+        response = await self.core.request(self.download_url, headers={"Range": "bytes=0-65535"})
+        return library.jpeg_dimensions(response.content)
+
+    @download_errors(DownloadFailed)
+    async def download(self, configuration: DownloadConfigRAW) -> bool:
+        """Download the original JPEG. PornTrex offers a single original per photo."""
+        config = prepare_download_config(configuration, self.title)
+        if not config.no_title:
+            config.path = str(Path(config.path).with_suffix(".jpg"))
+        return await self.core.legacy_download(url=self.download_url, configuration=config)
+
+
+@dataclass(kw_only=True, slots=True)
+class Album(BaseMedia):
+    name: str | None = media_field("html")
+    image_count: int | None = media_field("html")
+    thumbnail: str | None = media_field("html")
+    author: str | None = media_field("html")
+    loader_methods: ClassVar[dict[str, str]] = {"html": "_load_html"}
+
+    async def _load_html(self):
+        content = LexborHTMLParser(await self.core.fetch_text(self.url))
+        rows = library.image_rows(content, self.url)
+        return {"name": library.album_name(content), "image_count": len(rows),
+                "thumbnail": rows[0]["thumbnail"] if rows else None,
+                "author": rows[0]["author"] if rows else None}
+
+    def images(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Image]:
+        def image(*, core, **fields):
+            return Image(core=library.media_core(core), **fields)
+
+        return paginated_stream(
+            core=self.core, constructor=image, item_extractor=partial(library.image_rows, album_url=self.url),
+            page_url=lambda _page: self.url, page_info=lambda *_: PageInfo(terminal=True),
+            pages=pages, start_page=start_page, verify_first=True,
+            iterator_config=iterator_config or make_iterator_config(load_specific_sources=()),
+        )
+
+
+class Account:
+    """Read the signed-in member's library without mutating the public session."""
+
+    def __init__(self, core: BaseCore, cookies: library.SessionCookies):
+        self._reader = library.AccountReader(core, cookies)
+
+    async def verify_session(self) -> None:
+        await self._reader.fetch_text(library.ORIGIN + "/my/playlists/")
+
+    def copy_session_cookies(self) -> CookieJar:
+        return self._reader.copy_cookies()
+
+    def clear_session(self) -> None:
+        self._reader.cookies.clear()
+
+    def _list(self, path, block, model, extractor, pages, iterator_config, start_page):
+        return library.stream(self._reader, library.ORIGIN + "/my/" + path, block, model, extractor,
+                              pages, iterator_config, start_page)
+
+    def get_favorites(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Video]:
+        return self._list("favourites/videos/", library.FAVORITES, _video, library.video_rows,
+                          pages, iterator_config, start_page)
+
+    get_favorite_videos = get_favorites
+
+    def get_playlists(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Playlist]:
+        return self._list("playlists/", library.PLAYLISTS, Playlist,
+                          partial(library.directory_rows, kind="playlists"), pages, iterator_config, start_page)
+
+    def get_favorite_albums(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Album]:
+        return self._list("favourites/albums/", library.ALBUMS, Album,
+                          partial(library.directory_rows, kind="albums"), pages, iterator_config, start_page)
+
+    def get_subscriptions(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[User]:
+        def user(*, core, **fields):
+            return User(core=library.media_core(core), **fields)
+
+        return self._list("subscriptions/", library.SUBSCRIPTIONS, user,
+                          partial(library.directory_rows, kind="members"), pages, iterator_config, start_page)
+
+    def get_subscription_videos(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Video]:
+        return self._list("subscriptions/", library.FEED, _video, library.video_rows,
+                          pages, iterator_config, start_page)
+
+    def get_subscription_albums(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Album]:
+        return self._list("subscriptions/", library.FEED_ALBUMS, Album,
+                          partial(library.directory_rows, kind="albums"), pages, iterator_config, start_page)
+
+
 class Client:
     def __init__(self, core: BaseCore | None = None):
         if core is None:
             core = BaseCore()
         self.core = core or BaseCore()
         self.core.initialize_session()
+        self.account: Account | None = None
+
+    def get_account(self, cookies: library.SessionCookies) -> Account:
+        self.account = Account(self.core, cookies)
+        return self.account
+
+    async def get_user(self, url: str, load_html: bool = True) -> User:
+        user = User(url=library.site_link(url, "members"), core=self.core)
+        if load_html:
+            await user.load_sources("html")
+        return user
+
+    async def get_playlist(self, url: str, load_html: bool = True) -> Playlist:
+        playlist = Playlist(url=library.site_link(url, "playlists"), core=self.core)
+        if load_html:
+            await playlist.load_sources("html")
+        return playlist
+
+    async def get_album(self, url: str, load_html: bool = True) -> Album:
+        album = Album(url=library.site_link(url, "albums"), core=self.core)
+        if load_html:
+            await album.load_sources("html")
+        return album
+
+    async def get_image(self, url: str) -> Image:
+        """Resolve an Album.images() link using the current public album page."""
+        album = library.site_link(url, "albums")
+        match = re.fullmatch(r"image-([0-9]+)", urlsplit(url).fragment)
+        if not match:
+            raise ValueError("Use a PornTrex image link from Album.images().")
+        content = await self.core.fetch_text(album)
+        for row in library.image_rows(content, album):
+            if row["image_id"] == match[1]:
+                return Image(core=self.core, **row)
+        raise NotFound("Image missing from this PornTrex album.")
 
     async def get_video(self, url: str, load_html: bool = True) -> Video:
         video = Video(url=url, core=self.core)
