@@ -83,6 +83,8 @@ class Video(BaseMedia):
     thumbnail: str | None = media_field("html")
     direct_download_urls: list[str] | None = media_field("html")
     video_qualities: list[str] | None = media_field("html")
+    advertised_quality: str | None = None
+    screenshots: list[str] | None = None
 
     loader_methods: ClassVar[dict[str, str]] = {"html": "_load_html"}
 

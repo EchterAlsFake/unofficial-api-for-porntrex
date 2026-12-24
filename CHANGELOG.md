@@ -1,3 +1,8 @@
+# 2.2.0 — 2026-12-24
+
+- Expose the card badge as `advertised_quality` and retain the available screenshot URLs in `screenshots`. Load `video_qualities` from the player when selecting a download.
+- Requires `eaf-base-api>=5.1.0`.
+
 # 2.1.0
 
 - Connect a signed-in account with a browser cookie jar or a cookie mapping.

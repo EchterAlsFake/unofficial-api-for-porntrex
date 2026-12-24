@@ -35,10 +35,13 @@ def extractor_html(content: str) -> list[dict[str, Any]]:
             video_data["title"] = img_tag.attributes.get("alt")
             video_data["thumbnail"] = img_tag.attributes.get("data-src")
 
-        # 5. Qualities (Stored as a list)
+        # A single badge is not the list of downloadable renditions.
         quality_tag = container.css_first("span.quality")
         if quality_tag:
-            video_data["video_qualities"] = [quality_tag.text(strip=True)]
+            video_data["advertised_quality"] = quality_tag.text(strip=True)
+        screenshots = [n.attributes["data-src"] for n in container.css(".screenshots-list [data-src]")]
+        if screenshots:
+            video_data["screenshots"] = screenshots
 
         # 6. Views
         views_tag = container.css_first("div.viewsthumb")
